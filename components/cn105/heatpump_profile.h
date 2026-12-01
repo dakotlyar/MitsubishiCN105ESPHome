@@ -71,7 +71,11 @@ class HeatPumpProfile final : public Cn105ProtocolProfile {
     bool shouldApplyIncomingSetpoint(const heatpumpSettings& settings);
     bool shouldIgnoreIncomingVane(const heatpumpSettings& settings) const;
 
-    void setActionIfOperatingTo(climate::ClimateAction action);
+    void setActionIfOperatingTo(climate::ClimateAction action,
+                                HeatPumpProtocol::ActionDirection direction = HeatPumpProtocol::ActionDirection::NONE);
+    void resetActiveLatch();
+    float actionSetpointFor(HeatPumpProtocol::ActionDirection direction);
+    HeatPumpProtocol::ActiveLatch active_latch_;
     bool setActionFromAutoDirection();
 };
 

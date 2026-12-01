@@ -4,6 +4,8 @@
 #include "heatpumpFunctions.h"
 #include "localization.h"
 #include <cmath>
+#include <cstring>
+#include <initializer_list>
 #include "esphome/components/climate/climate_mode.h"
 
 namespace esphome::cn105 {
@@ -246,6 +248,57 @@ struct HeatPumpProtocol {
                                                     climate::ClimateAction active_action) {
         const bool stage_active = use_stage && stage != nullptr && std::strcmp(stage, STAGE_MAP[0]) != 0;
         return operating || stage_active ? active_action : climate::CLIMATE_ACTION_IDLE;
+    }
+    // Units that never answer the 0x06 Status request have no "operating" flag. For those,
+    // stage != IDLE is too eager: the fan keeps running at LOW/GENTLE with no heat call.
+    // The latch below tells a real heat/cool call apart from fan-only circulation.
+    // The margins come from a single test on 2026-12-01 and may be tuned.
+    static constexpr float ACTION_ENTER_MARGIN_C = 1.0f;  // demand needed to latch on from a non-IDLE stage
+    static constexpr float ACTION_EXIT_MARGIN_C = 1.0f;   // overshoot (negative demand) that latches off
+
+    enum class ActionDirection : uint8_t { NONE, HEAT, COOL };
+
+    struct ActiveLatch {
+        bool active = false;
+        ActionDirection direction = ActionDirection::NONE;
+    };
+
+    static bool is_one_of(const char* value, std::initializer_list<const char*> names) {
+        if (value == nullptr) return false;
+        for (const char* name : names) {
+            if (std::strcmp(value, name) == 0) return true;
+        }
+        return false;
+    }
+
+    // Pure latch update. Returns the new latch state; `prev` is not modified.
+    // Latch OFF wins over latch ON when both would apply.
+    static ActiveLatch next_active_latch(const ActiveLatch& prev, ActionDirection direction, const char* stage,
+                                         const char* sub_mode, float room, float setpoint) {
+        ActiveLatch next{prev.active, direction};
+        if (direction == ActionDirection::NONE || prev.direction != direction) next.active = false;
+        if (direction == ActionDirection::NONE) return next;
+        const bool have_temps = !std::isnan(room) && !std::isnan(setpoint);
+        const float demand = !have_temps ? 0.0f
+                             : direction == ActionDirection::HEAT ? setpoint - room : room - setpoint;
+        const bool idle = stage != nullptr && std::strcmp(stage, STAGE_MAP[0]) == 0;
+        const bool running = stage != nullptr && !idle;
+        const bool defrost = sub_mode != nullptr && std::strcmp(sub_mode, "DEFROST") == 0;
+        if ((idle && !defrost) || (have_temps && demand <= -ACTION_EXIT_MARGIN_C)) {
+            next.active = false;
+        } else if ((direction == ActionDirection::HEAT && is_one_of(sub_mode, {"PREHEAT", "WARMUP"})) ||
+                   is_one_of(stage, {"MEDIUM", "MODERATE", "HIGH", "DIFFUSE"}) ||
+                   (running && have_temps && demand >= ACTION_ENTER_MARGIN_C)) {
+            next.active = true;
+        }
+        return next;
+    }
+    // Latched variant of operating_action() for use_stage_for_operating_status. Updates `latch`.
+    static climate::ClimateAction latched_operating_action(ActiveLatch& latch, ActionDirection direction, bool operating,
+                                                            const char* stage, const char* sub_mode, float room,
+                                                            float setpoint, climate::ClimateAction active_action) {
+        latch = next_active_latch(latch, direction, stage, sub_mode, room, setpoint);
+        return operating || latch.active ? active_action : climate::CLIMATE_ACTION_IDLE;
     }
     static float decode_temperature(const uint8_t* data, float previous, bool special_table,
                                     bool& encoding_b, bool& encoding_b_latched) {

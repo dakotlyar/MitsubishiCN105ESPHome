@@ -247,27 +247,25 @@ bool HeatPumpProfile::decode_submode() {
     ESP_LOGD("Decoder", "[Auto Mode Sub Mode  : %s]", receivedSettings.auto_sub_mode);
 
     //hp_.heatpumpUpdate(receivedSettings);
+    // Apply stage, sub mode and auto sub mode first, then compute the action once so it
+    // never sees a stage from this packet combined with the previous packet's sub mode.
+    bool action_changed = false;
     if (hp_.stage_sensor_ != nullptr) {
         if (!hp_.currentSettings.stage || strcmp(receivedSettings.stage, hp_.currentSettings.stage) != 0) {
             hp_.currentSettings.stage = receivedSettings.stage;
             hp_.stage_sensor_->publish_state(receivedSettings.stage);
 
-            // If using stage as operating fallback, update action immediately when stage changes
-            // and publish to Home Assistant
+            // If using stage as operating fallback, the action depends on the stage
             if (hp_.use_stage_for_operating_status_) {
-                this->update_action();
-                climate_changed = true;
+                action_changed = true;
             }
         }
     }
-    if (HeatPumpProtocol::apply_sub_mode(hp_.currentSettings, receivedSettings.sub_mode,
-                                       [this]() { this->update_action(); })) {
+    if (HeatPumpProtocol::apply_sub_mode(hp_.currentSettings, receivedSettings.sub_mode, []() {})) {
         if (hp_.Sub_mode_sensor_ != nullptr) {
             hp_.Sub_mode_sensor_->publish_state(receivedSettings.sub_mode);
         }
-        // The 0x09 sub-mode can change independently of the normal status packet.
-        // Ask the driver to publish the refreshed action even without a sub-mode sensor.
-        climate_changed = true;
+        action_changed = true;
     }
     // Track the auto sub mode even without its sensor: update_action() reads it to
     // report the direction hardware AUTO actually chose.
@@ -276,7 +274,12 @@ bool HeatPumpProfile::decode_submode() {
         if (hp_.Auto_sub_mode_sensor_ != nullptr) {
             hp_.Auto_sub_mode_sensor_->publish_state(receivedSettings.auto_sub_mode);
         }
+        action_changed = true;
+    }
+    if (action_changed) {
         this->update_action();
+        // The 0x09 sub-mode can change independently of the normal status packet.
+        // Ask the driver to publish the refreshed action even without a sub-mode sensor.
         climate_changed = true;
     }
 
@@ -802,16 +805,17 @@ void HeatPumpProfile::update_action() {
         switch (hp_.mode) {
         case climate::CLIMATE_MODE_HEAT:
             //hp_.setActionIfOperatingAndCompressorIsActiveTo(climate::CLIMATE_ACTION_HEATING);
-            this->setActionIfOperatingTo(climate::CLIMATE_ACTION_HEATING);
+            this->setActionIfOperatingTo(climate::CLIMATE_ACTION_HEATING, HeatPumpProtocol::ActionDirection::HEAT);
             break;
         case climate::CLIMATE_MODE_COOL:
             //hp_.setActionIfOperatingAndCompressorIsActiveTo(climate::CLIMATE_ACTION_COOLING);
-            this->setActionIfOperatingTo(climate::CLIMATE_ACTION_COOLING);
+            this->setActionIfOperatingTo(climate::CLIMATE_ACTION_COOLING, HeatPumpProtocol::ActionDirection::COOL);
             break;
         case climate::CLIMATE_MODE_HEAT_COOL:
             if (this->setActionFromAutoDirection()) {
                 break;
             }
+            this->resetActiveLatch();
             if (hp_.traits().supports_mode(climate::CLIMATE_MODE_HEAT) &&
                 hp_.traits().supports_mode(climate::CLIMATE_MODE_COOL)) {
                 // Logique Deadband pour HEAT_COOL
@@ -831,6 +835,7 @@ void HeatPumpProfile::update_action() {
             if (this->setActionFromAutoDirection()) {
                 break;
             }
+            this->resetActiveLatch();
             if (hp_.traits().supports_mode(climate::CLIMATE_MODE_HEAT) &&
                 hp_.traits().supports_mode(climate::CLIMATE_MODE_COOL)) {
                 // If the unit supports both heating and cooling
@@ -867,12 +872,15 @@ void HeatPumpProfile::update_action() {
 
         case climate::CLIMATE_MODE_DRY:
             //hp_.setActionIfOperatingAndCompressorIsActiveTo(climate::CLIMATE_ACTION_DRYING);
+            this->resetActiveLatch();
             this->setActionIfOperatingTo(climate::CLIMATE_ACTION_DRYING);
             break;
         case climate::CLIMATE_MODE_FAN_ONLY:
+            this->resetActiveLatch();
             hp_.action = climate::CLIMATE_ACTION_FAN;
             break;
         default:
+            this->resetActiveLatch();
             hp_.action = climate::CLIMATE_ACTION_OFF;
         }
     }
@@ -894,9 +902,29 @@ bool HeatPumpProfile::can_control_airflow() const {
 }
 
 
-void HeatPumpProfile::setActionIfOperatingTo(climate::ClimateAction action_if_operating) {
-    hp_.action = HeatPumpProtocol::operating_action(hp_.currentStatus.operating,
-        hp_.use_stage_for_operating_status_, hp_.currentSettings.stage, action_if_operating);
+void HeatPumpProfile::setActionIfOperatingTo(climate::ClimateAction action_if_operating,
+                                             HeatPumpProtocol::ActionDirection direction) {
+    if (!hp_.use_stage_for_operating_status_ || direction == HeatPumpProtocol::ActionDirection::NONE) {
+        hp_.action = HeatPumpProtocol::operating_action(hp_.currentStatus.operating,
+            hp_.use_stage_for_operating_status_, hp_.currentSettings.stage, action_if_operating);
+        return;
+    }
+    hp_.action = HeatPumpProtocol::latched_operating_action(active_latch_, direction, hp_.currentStatus.operating,
+        hp_.currentSettings.stage, hp_.currentSettings.sub_mode, hp_.getCurrentTemperature(),
+        this->actionSetpointFor(direction), action_if_operating);
+}
+
+void HeatPumpProfile::resetActiveLatch() {
+    active_latch_ = HeatPumpProtocol::ActiveLatch{};
+}
+
+// Setpoint the unit is working towards in the given direction.
+float HeatPumpProfile::actionSetpointFor(HeatPumpProtocol::ActionDirection direction) {
+    if (cn105_traits_requires_two_point(hp_.traits())) {
+        return direction == HeatPumpProtocol::ActionDirection::COOL ? hp_.getTargetTemperatureHigh()
+                                                                    : hp_.getTargetTemperatureLow();
+    }
+    return hp_.getTargetTemperature();
 }
 
 // Hardware AUTO (HEAT_COOL / AUTO) picks its own direction, which can disagree with
@@ -905,10 +933,10 @@ void HeatPumpProfile::setActionIfOperatingTo(climate::ClimateAction action_if_op
 bool HeatPumpProfile::setActionFromAutoDirection() {
     switch (cn105_protocol::auto_direction(hp_.currentSettings.auto_sub_mode)) {
     case cn105_protocol::AutoDirection::HEAT:
-        this->setActionIfOperatingTo(climate::CLIMATE_ACTION_HEATING);
+        this->setActionIfOperatingTo(climate::CLIMATE_ACTION_HEATING, HeatPumpProtocol::ActionDirection::HEAT);
         return true;
     case cn105_protocol::AutoDirection::COOL:
-        this->setActionIfOperatingTo(climate::CLIMATE_ACTION_COOLING);
+        this->setActionIfOperatingTo(climate::CLIMATE_ACTION_COOLING, HeatPumpProtocol::ActionDirection::COOL);
         return true;
     default:
         return false;

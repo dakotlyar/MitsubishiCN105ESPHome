@@ -48,6 +48,7 @@ add_executable(cn105_tests
     test_climate_action.cpp
     test_auto_direction.cpp
     test_sub_mode.cpp
+    test_active_latch.cpp
     test_idle_dual_band.cpp
 )
 
