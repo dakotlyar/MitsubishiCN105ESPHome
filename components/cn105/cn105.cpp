@@ -109,7 +109,7 @@ void CN105Climate::registerInfoRequests() {
     scheduler_.register_request(r_room);
 
     // 0x06 Status
-    InfoRequest r_status("status", "Status", 0x06, 3, 0);
+    InfoRequest r_status("status", "Status", 0x06, 3, 500);
     r_status.onResponse = [this](CN105Climate& self) { (void)self; this->getOperatingAndCompressorFreqFromResponsePacket(); };
     scheduler_.register_request(r_status);
 
