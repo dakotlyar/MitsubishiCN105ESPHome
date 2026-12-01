@@ -75,9 +75,22 @@ TEST(ActiveLatch, WarmupLatchesHeatOnly) {
     EXPECT_EQ(step(c, Dir::COOL, "LOW", "PREHEAT", 20, 20), CLIMATE_ACTION_IDLE);
 }
 
-TEST(ActiveLatch, StageIdleBeatsPreheat) {
+TEST(ActiveLatch, PreheatBeatsIdleStageInHeat) {
+    ActiveLatch h;
+    EXPECT_EQ(step(h, Dir::HEAT, "IDLE", "PREHEAT", 20, 22), CLIMATE_ACTION_HEATING);
+    ActiveLatch w;
+    EXPECT_EQ(step(w, Dir::HEAT, "IDLE", "WARMUP", 20, 22), CLIMATE_ACTION_HEATING);
+    ActiveLatch c;
+    EXPECT_EQ(step(c, Dir::COOL, "IDLE", "PREHEAT", 20, 22), CLIMATE_ACTION_IDLE);
+}
+
+TEST(ActiveLatch, CertainSignalsBeatOvershoot) {
+    ActiveLatch m;
+    EXPECT_EQ(step(m, Dir::HEAT, "MEDIUM", "NORMAL", 24, 22), CLIMATE_ACTION_HEATING);  // demand -2
+    ActiveLatch p;
+    EXPECT_EQ(step(p, Dir::HEAT, "LOW", "PREHEAT", 24, 22), CLIMATE_ACTION_HEATING);
     ActiveLatch l;
-    EXPECT_EQ(step(l, Dir::HEAT, "IDLE", "PREHEAT", 20, 22), CLIMATE_ACTION_IDLE);
+    EXPECT_EQ(step(l, Dir::HEAT, "LOW", "NORMAL", 24, 22), CLIMATE_ACTION_IDLE);  // demand -2, nothing certain
 }
 
 TEST(ActiveLatch, HighStagesLatchOn) {

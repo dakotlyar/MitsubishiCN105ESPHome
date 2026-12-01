@@ -272,7 +272,7 @@ struct HeatPumpProtocol {
     }
 
     // Pure latch update. Returns the new latch state; `prev` is not modified.
-    // Latch OFF wins over latch ON when both would apply.
+    // Certain ON signals (PREHEAT/WARMUP in HEAT, MEDIUM+ stages) win over the OFF rules.
     static ActiveLatch next_active_latch(const ActiveLatch& prev, ActionDirection direction, const char* stage,
                                          const char* sub_mode, float room, float setpoint) {
         ActiveLatch next{prev.active, direction};
@@ -284,11 +284,13 @@ struct HeatPumpProtocol {
         const bool idle = stage != nullptr && std::strcmp(stage, STAGE_MAP[0]) == 0;
         const bool running = stage != nullptr && !idle;
         const bool defrost = sub_mode != nullptr && std::strcmp(sub_mode, "DEFROST") == 0;
-        if ((idle && !defrost) || (have_temps && demand <= -ACTION_EXIT_MARGIN_C)) {
+        const bool certain_on = (direction == ActionDirection::HEAT && is_one_of(sub_mode, {"PREHEAT", "WARMUP"})) ||
+                                is_one_of(stage, {"MEDIUM", "MODERATE", "HIGH", "DIFFUSE"});
+        if (certain_on) {
+            next.active = true;  // certain signals win over the OFF rules (hot adjust can hold the fan off)
+        } else if ((idle && !defrost) || (have_temps && demand <= -ACTION_EXIT_MARGIN_C)) {
             next.active = false;
-        } else if ((direction == ActionDirection::HEAT && is_one_of(sub_mode, {"PREHEAT", "WARMUP"})) ||
-                   is_one_of(stage, {"MEDIUM", "MODERATE", "HIGH", "DIFFUSE"}) ||
-                   (running && have_temps && demand >= ACTION_ENTER_MARGIN_C)) {
+        } else if (running && have_temps && demand >= ACTION_ENTER_MARGIN_C) {
             next.active = true;
         }
         return next;
