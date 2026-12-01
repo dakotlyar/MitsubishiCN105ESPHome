@@ -328,8 +328,6 @@ void HeatPumpProfile::apply_received_settings(heatpumpSettings& settings) {
         this->reconcile_power_mode(settings, true);
     }
 
-    this->update_action();       // update action info on HA climate component
-
     if (hp_.wantedSettings.fan == nullptr) {  // to prevent overwriting a user demand
         this->reconcile_fan(settings, true);
     }
@@ -346,6 +344,9 @@ void HeatPumpProfile::apply_received_settings(heatpumpSettings& settings) {
         this->update_target_temperatures(settings.temperature);
         hp_.currentSettings.temperature = settings.temperature;
     }
+
+    // After the setpoint is applied: the action latch compares room temperature to the new setpoint.
+    this->update_action();       // update action info on HA climate component
 
     hp_.currentSettings.iSee = settings.iSee;
 
